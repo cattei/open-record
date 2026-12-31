@@ -177,6 +177,7 @@ class RecWindow(QMainWindow):
         self.setMinimumSize(660, 600)
         self._build_ui()
         self._apply_config_to_ui()
+        self._fit_window_size()
 
         self.log_signal.connect(self._append_log)
         self._alert_signal.connect(self._on_alert)
@@ -202,6 +203,20 @@ class RecWindow(QMainWindow):
         self._boot_service()
         self._first_run_autostart()
         self._promote_tray_icon()
+
+    # ---------- 窗口尺寸 ----------
+    def _fit_window_size(self):
+        """把窗口撑到装得下全部内容。
+
+        为什么必须显式做：顶层窗口没指定过尺寸时，Qt 在 show() 里按 sizeHint
+        开窗，但会把初始高度压到屏幕可用高度的 2/3（约 640px）。内容一旦比这高，
+        外层 QVBoxLayout 就只能把各行挤扁——排期那几行被压成 0 高，控件对象和
+        可访问性节点都还在（UIA 查得到），屏幕上却什么都画不出来。所以直接按
+        sizeHint 定初始尺寸，并把最小高度钉在内容高度上，用户再缩小窗口也不会挤扁。
+        """
+        hint = self.sizeHint()
+        self.resize(max(660, hint.width()), max(600, hint.height()))
+        self.setMinimumHeight(max(600, hint.height()))
 
     # ---------- 托盘可见性 ----------
     def _promote_tray_icon(self):

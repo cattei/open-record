@@ -266,6 +266,47 @@ def test_wiring():
     check("退出时停止飞书长连接", "self._feishu_bot.stop(timeout=1.0)" in gui_src)
 
 
+def test_window_fits_schedule_controls():
+    """回归：主窗口开窗时必须装得下排期控件。
+
+    曾经的事故：Qt 把未指定尺寸的顶层窗口高度压到屏幕 2/3（640px），
+    内容需要 ~758px，外层布局把排期那几行挤成 0 高——控件对象还在、UIA 也查得到，
+    但像素里什么都看不到（用户看到的仍是「老界面」）。这里离屏起一个真实
+    主窗口（跳过服务/托盘，只建界面），断言窗口高度、设置框和排期容器都达到 sizeHint。
+    """
+    # 自带的 PySide6 只带了 windows 平台插件，没有 offscreen；
+    # WA_DontShowOnScreen 让窗口走真实的布局/绘制流程但不显示在屏幕上。
+    import gui
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication, QFrame, QMainWindow
+    qapp = QApplication.instance() or QApplication([])
+    w = gui.RecWindow.__new__(gui.RecWindow)
+    QMainWindow.__init__(w)
+    w.setMinimumSize(660, 600)
+    w.cfg = gui.deep_merge(gui.DEFAULTS, {})
+    w._build_ui()
+    w._fit_window_size()
+    w.setAttribute(Qt.WA_DontShowOnScreen, True)
+    w.show()
+    for _ in range(10):
+        qapp.processEvents()
+    hint = w.sizeHint()
+    sched = w.chk_schedule.parent()
+    box = w.findChild(QFrame, "settingsBox")
+    check("开窗高度不低于内容所需", w.height() >= hint.height(),
+          f"win={w.height()} hint={hint.height()}")
+    check("窗口最小高度钉在内容高度", w.minimumHeight() >= hint.height())
+    check("设置框拿到完整高度", box.height() >= box.sizeHint().height(),
+          f"box={box.height()} hint={box.sizeHint().height()}")
+    check("排期容器没有被挤扁", sched.height() >= sched.sizeHint().height() >= 60,
+          f"sched={sched.height()} hint={sched.sizeHint().height()}")
+    check("排期控件有可见高度", w.chk_schedule.height() >= 12 and w.ed_sched_start.height() >= 24
+          and all(d.height() >= 12 for d in w.chk_days),
+          f"chk={w.chk_schedule.height()} start={w.ed_sched_start.height()}")
+    check("排期控件落在窗口可见范围内", sched.mapTo(w, sched.rect().bottomLeft()).y() < w.height())
+    w.hide()
+
+
 def main():
     for fn in (test_defaults, test_normalize_robust, test_day_window, test_all_days,
                test_overnight, test_equal_start_end_is_24h, test_next_window_and_describe,
@@ -273,7 +314,8 @@ def main():
                test_runner_manual_recording_untouched,
                test_runner_disabled_and_disable_while_active,
                test_runner_retry_on_failure, test_runner_overnight,
-               test_runner_24h_equal_start_end, test_wiring):
+               test_runner_24h_equal_start_end, test_wiring,
+               test_window_fits_schedule_controls):
         print(f"\n[{fn.__name__}]")
         fn()
     print("\n" + "=" * 60)
