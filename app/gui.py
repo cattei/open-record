@@ -22,12 +22,12 @@ import sys
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Qt, QTime, QTimer, Signal
 from PySide6.QtGui import QFont, QIcon
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QDialog, QFileDialog, QFrame, QGridLayout,
     QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
-    QVBoxLayout, QWidget,
+    QTimeEdit, QVBoxLayout, QWidget,
 )
 
 # 目录约定：
@@ -47,6 +47,7 @@ sys.path.insert(0, str(APP_DIR))
 
 import autostart  # noqa: E402
 import feishu_setup  # noqa: E402
+import schedule as schedlib  # noqa: E402
 import trayfix  # noqa: E402
 from service import RecService  # noqa: E402
 from singleton import InstanceLock, notify_existing  # noqa: E402
@@ -85,6 +86,9 @@ QLineEdit {{ background:{C_BG}; border:1px solid {C_LINE}; border-radius:8px;
              padding:5px 10px; selection-background-color:{C_BLUE}; }}
 QLineEdit:focus {{ border:1px solid {C_BLUE}; }}
 QLineEdit:read-only {{ background:#fbfbfc; color:{C_SUB}; }}
+QTimeEdit {{ background:{C_BG}; border:1px solid {C_LINE}; border-radius:8px;
+             padding:4px 8px; selection-background-color:{C_BLUE}; }}
+QTimeEdit:focus {{ border:1px solid {C_BLUE}; }}
 QPushButton#secondary {{ background:{C_BG}; border:1px solid #d4d8de; border-radius:8px;
                          padding:6px 14px; color:{C_TEXT}; }}
 QPushButton#secondary:hover {{ background:#f2f4f7; border-color:#c3c8d0; }}
@@ -157,11 +161,13 @@ class RecWindow(QMainWindow):
         self.svc: RecService | None = None
         self._busy = False
         self._recording = False
+        self._sched_hint_tick = 0      # _tick 每 5 次（1 秒）刷新一次排期提示
         self._really_quit = False
         self._dead = False          # 窗口已销毁时置位，拦住后台线程的 emit
         self._start_hidden = start_hidden
         self._httpd = None
         self._feishu_bot = None
+        self._feishu_creds: tuple[str, str] | None = None
         # 托盘 show() 是否成功。注意它探测不到 Win11 溢出区（那种情况也是 True），
         # 只对应「托盘根本不可用」；False 时窗口必须强制亮出。
         self._tray_visible = True
@@ -363,6 +369,72 @@ class RecWindow(QMainWindow):
             "开启后待命期间保持开流，能补上完整的预录时长，代价是麦克风被常驻占用。")
         grid.addWidget(self.chk_always_on_mic, 4, 0, 1, 3)
 
+        # 自动录制时间段：勾星期几 + 起止时间；点「保存并生效」后由服务按时自动录。
+        sched_box = QWidget()
+        sv = QVBoxLayout(sched_box)
+        sv.setContentsMargins(0, 4, 0, 0)
+        sv.setSpacing(8)
+
+        top_row = QHBoxLayout()
+        top_row.setSpacing(8)
+        self.chk_schedule = QCheckBox("启用自动录制时间段")
+        self.chk_schedule.setCursor(Qt.PointingHandCursor)
+        self.chk_schedule.setToolTip(
+            "勾选后，在下面选定的星期与时段内自动开始录音，到点自动停止并保存 mp3。\n"
+            "只停自己按时开始的录音，不会打断你手动开始的录音；\n"
+            "单次最长仍受 max_hours 上限保护。")
+        top_row.addWidget(self.chk_schedule)
+        top_row.addStretch()
+        self.lbl_sched_hint = QLabel("自动录制未启用")
+        self.lbl_sched_hint.setObjectName("subtitle")
+        top_row.addWidget(self.lbl_sched_hint)
+        sv.addLayout(top_row)
+
+        days_row = QHBoxLayout()
+        days_row.setSpacing(4)
+        days_row.addWidget(QLabel("每周"))
+        days_row.addSpacing(2)
+        self.chk_days: list[QCheckBox] = []
+        for name in schedlib.WEEKDAY_CN:
+            cb = QCheckBox(name)
+            cb.setCursor(Qt.PointingHandCursor)
+            self.chk_days.append(cb)
+            days_row.addWidget(cb)
+        days_row.addStretch()
+        sv.addLayout(days_row)
+
+        time_row = QHBoxLayout()
+        time_row.setSpacing(8)
+        time_row.addWidget(QLabel("开始"))
+        self.ed_sched_start = QTimeEdit()
+        self.ed_sched_start.setDisplayFormat("HH:mm")
+        self.ed_sched_start.setFixedWidth(88)
+        self.ed_sched_start.setMinimumHeight(30)
+        self.ed_sched_start.setToolTip("每天从这个时间开始自动录音")
+        time_row.addWidget(self.ed_sched_start)
+        time_row.addWidget(QLabel("结束"))
+        self.ed_sched_end = QTimeEdit()
+        self.ed_sched_end.setDisplayFormat("HH:mm")
+        self.ed_sched_end.setFixedWidth(88)
+        self.ed_sched_end.setMinimumHeight(30)
+        self.ed_sched_end.setToolTip("到这个时间自动停止并保存（含跨夜：结束早于开始表示次日结束）")
+        time_row.addWidget(self.ed_sched_end)
+        time_row.addSpacing(4)
+        sched_note = QLabel("到点自动开始，到点自动停止并保存")
+        sched_note.setObjectName("subtitle")
+        time_row.addWidget(sched_note)
+        time_row.addStretch()
+        sv.addLayout(time_row)
+
+        grid.addWidget(sched_box, 5, 0, 1, 3)
+
+        # 任何排期控件变化都刷新提示（未保存时会注明「保存后生效」）
+        self.chk_schedule.toggled.connect(self._refresh_schedule_hint)
+        for cb in self.chk_days:
+            cb.toggled.connect(self._refresh_schedule_hint)
+        self.ed_sched_start.timeChanged.connect(self._refresh_schedule_hint)
+        self.ed_sched_end.timeChanged.connect(self._refresh_schedule_hint)
+
         grid.setColumnStretch(1, 1)
         outer.addWidget(box)
 
@@ -404,7 +476,38 @@ class RecWindow(QMainWindow):
         self.ed_app_id.setText(fs.get("app_id", ""))
         self.ed_secret.setText(fs.get("app_secret", ""))
         self.chk_always_on_mic.setChecked(bool(self.cfg.get("always_on_mic", False)))
+        sc = schedlib.normalize(self.cfg.get("schedule"))
+        self.chk_schedule.setChecked(sc["enabled"])
+        for cb, on in zip(self.chk_days, sc["days"]):
+            cb.setChecked(on)
+        sh, sm = (int(x) for x in sc["start"].split(":"))
+        eh, em = (int(x) for x in sc["end"].split(":"))
+        self.ed_sched_start.setTime(QTime(sh, sm))
+        self.ed_sched_end.setTime(QTime(eh, em))
+        self._refresh_schedule_hint()
         self._refresh_feishu_label()
+
+    def _schedule_from_ui(self) -> dict:
+        return schedlib.normalize({
+            "enabled": bool(self.chk_schedule.isChecked()),
+            "days": [bool(cb.isChecked()) for cb in self.chk_days],
+            "start": self.ed_sched_start.time().toString("HH:mm"),
+            "end": self.ed_sched_end.time().toString("HH:mm"),
+        })
+
+    def _refresh_schedule_hint(self, *args):
+        """提示区显示「进行中 / 下次何时开始」；改动未保存时注明保存后生效。"""
+        if not hasattr(self, "lbl_sched_hint"):
+            return
+        try:
+            draft = self._schedule_from_ui()
+        except Exception:
+            return
+        saved = schedlib.normalize(self.cfg.get("schedule"))
+        txt = schedlib.describe_next(draft)
+        if draft != saved:
+            txt += "（保存后生效）"
+        self.lbl_sched_hint.setText(txt)
 
     def _refresh_feishu_label(self):
         fs = self.cfg.get("feishu", {}) or {}
@@ -430,6 +533,8 @@ class RecWindow(QMainWindow):
 
         try:
             self.svc = RecService(root, self.cfg, notifier=notifier)
+            # 自动录制时间段的开始/停止/失败事件写进界面运行日志
+            self.svc.on_event = self._emit_log
             ok = self.svc.boot()
             self._emit_log("服务就绪" if ok else "服务启动失败，检查日志")
         except Exception as e:
@@ -440,8 +545,28 @@ class RecWindow(QMainWindow):
 
         fs = self.cfg.get("feishu") or {}
         if fs.get("enabled") and fs.get("app_id") and fs.get("app_secret"):
-            self._start_feishu(fs)
+            creds = (str(fs.get("app_id", "")), str(fs.get("app_secret", "")))
+            bot = self._feishu_bot
+            if bot is not None and bot.is_alive() and self._feishu_creds == creds:
+                # 凭据没变：沿用已连上的长连接，只把机器人指向新服务实例。
+                # 否则每次保存设置都会新建连接，撞上 SDK 只能用一次的全局事件循环。
+                bot.svc = self.svc
+                self._emit_log("飞书长连接已沿用，指向新服务")
+            else:
+                if bot is not None:
+                    try:
+                        bot.stop()
+                    except Exception:
+                        log.exception("停止旧飞书长连接失败")
+                self._feishu_bot = None
+                self._start_feishu(fs)
         else:
+            if self._feishu_bot is not None:
+                try:
+                    self._feishu_bot.stop()
+                except Exception:
+                    log.exception("停止飞书长连接失败")
+                self._feishu_bot = None
             self.lbl_fs.setText("飞书未启用")
 
     def _stop_http(self):
@@ -481,6 +606,7 @@ class RecWindow(QMainWindow):
                 bot = FeishuBot(fs.get("app_id", ""), fs.get("app_secret", ""), self.svc)
                 bot.start()
                 self._feishu_bot = bot
+                self._feishu_creds = (str(fs.get("app_id", "")), str(fs.get("app_secret", "")))
                 self._emit_log("飞书长连接已启用")
             except Exception as e:
                 self._emit_log(f"飞书启动失败：{e}")
@@ -546,6 +672,14 @@ class RecWindow(QMainWindow):
         self.cfg["autostart"] = want_auto
         # 预录开关：改变它需要重启服务才生效（Recorder 构造时读取）
         self.cfg["always_on_mic"] = bool(self.chk_always_on_mic.isChecked())
+        # 自动录制时间段：保存后由重启后的服务按新排期生效
+        sched = self._schedule_from_ui()
+        if sched["enabled"] and not any(sched["days"]):
+            QMessageBox.warning(
+                self, "自动录制时间段",
+                "已启用自动录制，请至少勾选一个星期（例如周一）。")
+            return
+        self.cfg["schedule"] = sched
         save_config(self.cfg)
         self._apply_autostart(want_auto, quiet=True)
         self._refresh_feishu_label()
@@ -656,6 +790,11 @@ class RecWindow(QMainWindow):
     def _tick(self):
         if not self.svc:
             return
+        # 每秒刷新一次「下次自动录制 / 进行中」提示
+        self._sched_hint_tick -= 1
+        if self._sched_hint_tick <= 0:
+            self._sched_hint_tick = 5
+            self._refresh_schedule_hint()
         try:
             st = self.svc.status()
         except Exception:
@@ -859,6 +998,12 @@ class RecWindow(QMainWindow):
         self._dead = True
         self.timer.stop()
         self._stop_http()
+        if self._feishu_bot is not None:
+            try:
+                self._feishu_bot.stop(timeout=1.0)
+            except Exception:
+                log.exception("关闭时停止飞书长连接出错")
+            self._feishu_bot = None
         if self.svc:
             try:
                 self.svc.stop_all()

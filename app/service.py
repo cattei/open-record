@@ -29,6 +29,7 @@ from pathlib import Path
 from asr import AsrEngine, SessionTranscriber
 from config import DEFAULTS as DEFAULT_CONFIG, load as _cfg_load, normalize as _cfg_normalize
 from recorder import Recorder
+from schedule import ScheduleRunner, normalize as _sched_normalize
 from miclock import MicLock as _MicLock, write_holder as miclock_write_holder, read_holder as miclock_read_holder, clear_holder as miclock_clear_holder
 
 log = logging.getLogger("service")
@@ -82,6 +83,18 @@ class RecService:
         # 超时守护线程（boot() 里启动）
         self._watchdog: threading.Thread | None = None
         self._watchdog_stop = threading.Event()
+        # 自动录制时间段调度线程（boot() 里启动）
+        self._sched_thread: threading.Thread | None = None
+        self._sched_stop = threading.Event()
+        # 排期事件回调（GUI 用来写运行日志），签名为 callable(msg: str)
+        self.on_event = None
+        self._sched_runner = ScheduleRunner(
+            start=lambda: self.cmd_start("自动录制", use_prebuffer=True),
+            stop=self._schedule_stop,
+            is_recording=lambda: self.recorder.status().get("state") == "recording",
+            event=self._emit_event,
+            logger=log,
+        )
         # finish_session 互斥：GUI 与 HTTP /stop 可能并发调用同一场会话，
         # 不加锁会并发合并 mp3，日志刷「分片文件被占用」（审计 P2）
         self._finish_lock = threading.Lock()
@@ -98,7 +111,11 @@ class RecService:
 
     def stop_all(self):
         """停止录音并释放资源，供 GUI 退出/重启服务时调用。"""
-        # 先停守护线程，避免它在释放过程中又触发一次收尾
+        # 先停调度与守护线程，避免它们在释放过程中又触发一次收尾
+        try:
+            self.shutdown_scheduler()
+        except Exception:
+            pass
         try:
             self.shutdown_watchdog()
         except Exception:
@@ -134,9 +151,43 @@ class RecService:
         if self._watchdog is None or not self._watchdog.is_alive():
             self._watchdog = threading.Thread(target=self._watchdog_loop, name="watchdog", daemon=True)
             self._watchdog.start()
-        log.info("服务就绪 录音目录=%s 超时上限=%sh 常驻麦克风=%s",
-                 self.rec_dir, self.cfg.get("max_hours", 6), self.cfg.get("always_on_mic", False))
+        # 自动录制时间段：每 2 秒看一次时间窗（精度到分钟，2 秒足够）。
+        self._sched_stop.clear()
+        if self._sched_thread is None or not self._sched_thread.is_alive():
+            self._sched_thread = threading.Thread(target=self._schedule_loop, name="schedule", daemon=True)
+            self._sched_thread.start()
+        log.info("服务就绪 录音目录=%s 超时上限=%sh 常驻麦克风=%s 自动录制=%s",
+                 self.rec_dir, self.cfg.get("max_hours", 6), self.cfg.get("always_on_mic", False),
+                 "已启用" if _sched_normalize(self.cfg.get("schedule")).get("enabled") else "未启用")
         return ok
+
+    def _schedule_loop(self):
+        """自动录制时间段：到点自动开始，到点自动停止并收尾出 mp3。"""
+        while not self._sched_stop.wait(2):
+            try:
+                self._sched_runner.tick(self.cfg.get("schedule"))
+            except Exception:
+                log.exception("自动录制时段检查异常，继续运行")
+
+    def shutdown_scheduler(self):
+        self._sched_stop.set()
+
+    def _schedule_stop(self):
+        """排期到点停止：cmd_stop 后异步收尾（合并 mp3），与 HTTP /stop 同路径。"""
+        r = self.cmd_stop()
+        if r.get("ok"):
+            threading.Thread(target=self.finish_session, daemon=True).start()
+        else:
+            log.warning("自动录制到点停止失败：%s", r.get("msg", ""))
+
+    def _emit_event(self, msg: str):
+        """排期事件（开始/停止/失败）投递给界面日志；没有界面时静默。"""
+        cb = self.on_event
+        if cb:
+            try:
+                cb(msg)
+            except Exception:
+                log.exception("排期事件回调失败")
 
     def _watchdog_loop(self):
         """每 10 秒检查一次，超过 max_hours 自动收尾，防止忘了说停导致盘满。"""
@@ -414,6 +465,14 @@ class RecService:
             st["elapsed_sec"] = round(time.monotonic() - self._started_monotonic, 1)
         st["max_hours"] = self.cfg["max_hours"]
         st["model"] = self.cfg["asr"]["model"]
+        _sc = _sched_normalize(self.cfg.get("schedule"))
+        st["schedule"] = {
+            "enabled": _sc["enabled"],
+            "active": self._sched_runner.active,
+            "days": _sc["days"],
+            "start": _sc["start"],
+            "end": _sc["end"],
+        }
         if self._last_result:
             lr = self._last_result
             st["last_result"] = {

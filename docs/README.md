@@ -104,6 +104,21 @@
 | `gain` | 12.0 | 软件增益倍数。麦克风声音小可调大，太吵可调小 |
 | `exclusive` | false | true 为独占麦克风（其他软件不能同时使用）|
 | `autostart` | true | 开机自启。界面和托盘菜单里也能改，一般不用手改这里 |
+| `schedule` | 未启用，周一至周五 09:00–18:00 | 自动录制时间段：`{"enabled": bool, "days": [周一..周日 7 个 bool], "start": "HH:MM", "end": "HH:MM"}`。界面设置区也能改，保存即生效 |
+
+#### 自动录制时间段（`app/schedule.py`）
+
+纯逻辑模块，不依赖 Qt / RecService，`ScheduleRunner` 的 start / stop / is_recording / now 都由调用方注入，方便单测。
+
+- `days[i]` 表示「时间窗从星期 i 开始」（周一=0 … 周日=6），不是「周日是第 7 天」也不是窗口期间任一天
+- `start < end`：当天 `[start, end)`；`start > end`：跨夜到次日 `end`；`start == end`：24 小时
+- 左闭右开：09:00 整点会开始，18:00 整点已经结束
+- 协作规则：只在「窗口内且当前没在录」时自动开始；只停自己启动的那次；窗口内被手动停掉（或 `max_hours` 超时保护停掉）后，本窗口不再自动重开，直到下个窗口
+- 自动开始返回 `ok=False`（例如麦克风被占）时只提示一次，之后继续按节拍重试，不会刷屏
+- `RecService._schedule_loop` 线程每 2 秒调一次 `ScheduleRunner.tick(self.cfg.get("schedule"))`；到点停止走 `_schedule_stop` → `cmd_stop()` + `finish_session()`，与 HTTP `/stop` 同一条路径（同样合并出 mp3）
+- GUI 只负责展示：`_refresh_schedule_hint` 每秒用 `describe_next` 刷新预告（下次何时开始 / 进行中何时停止；未保存的改动会带「（保存后生效）」）
+- `/status` 的返回多了一段 `schedule`: `{"enabled", "active", "days", "start", "end"}`；`active=true` 表示「当前这次录音是由时段自动启动的」
+- 重写 `config.json` 手改排期后需重启程序；界面改完点「保存并生效」立即生效（不重启程序，但服务会重启——录音期间不允许保存）
 
 #### 关于预录：默认不占麦克风
 
@@ -219,11 +234,12 @@ open-record\
 │   ├── recorder.py       录音采集
 │   ├── merge.py          合成 mp3
 │   ├── service.py        服务编排
+│   ├── schedule.py       自动录制时间段（纯逻辑 + ScheduleRunner）
 │   ├── feishu.py         飞书通道（可选）
 │   ├── asr.py            转写（默认不用）
 │   └── assets\           图标（蓝=待命 / 红=录音）
 ├── packaging\            构建脚本（打包、生成图标）
-├── tests\                回归测试（22 项断言）
+├── tests\                回归测试（unittest：regressions / feishu_setup / tray_promotion / schedule）
 ├── runtime\python\       内置 Python 运行时
 ├── recordings\           录音输出
 └── logs\                 运行日志

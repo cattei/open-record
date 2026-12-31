@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -200,6 +201,13 @@ class FeishuBot:
         self._seen: set[str] = set()
         self._lock = threading.Lock()
         self._ws = None
+        # 长连接状态：lark SDK 的 ws 客户端用的是模块级事件循环，只能用一次
+        # （第二次 run_until_complete 会报 "This event loop is already running"）。
+        # 所以每次 start() 都给这个 bot 配一个独立的新事件循环，并支持 stop()。
+        self._alive = False
+        self._stopping = False
+        self._loop = None
+        self._ws_thread = None
         # 上一段因超限没发出去的 mp3，供「切分」指令取用。
         # 存最近一次即可：用户看到超限提示后立刻回复「切分」，
         # 这种交互本来就紧邻发生，留历史队列反而会让「切分」切错文件。
@@ -638,7 +646,23 @@ class FeishuBot:
             event_handler=handler,
             log_level=lark.LogLevel.INFO,
         )
+        # lark SDK 把事件循环写成模块级全局 loop = asyncio.get_event_loop()，
+        # 一个进程里只能 run 一次。服务重启（保存设置）后旧 loop 仍在跑，
+        # 新连接就会报 "This event loop is already running"，飞书悄悄失联。
+        # 这里给每个 bot 换一个全新的 loop，旧连接的 loop 由 stop() 停掉。
+        try:
+            import lark_oapi.ws.client as _lark_ws_client
+            new_loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(new_loop)
+            _lark_ws_client.loop = new_loop
+            self._loop = new_loop
+        except Exception:
+            log.exception("为飞书长连接创建独立事件循环失败，退回 SDK 默认循环")
+            self._loop = None
+        self._stopping = False
+        self._alive = True
         t = threading.Thread(target=self._run, name="feishu-ws", daemon=True)
+        self._ws_thread = t
         t.start()
         log.info("飞书长连接线程已启动")
         return True
@@ -647,4 +671,28 @@ class FeishuBot:
         try:
             self._ws.start()   # 阻塞，SDK 内部自动重连
         except Exception:
-            log.exception("飞书长连接异常退出")
+            if self._stopping:
+                log.info("飞书长连接已停止")
+            else:
+                log.exception("飞书长连接异常退出")
+        finally:
+            self._alive = False
+
+    def is_alive(self) -> bool:
+        """长连接线程是否还活着（用于服务重启时判断能否沿用这条连接）。"""
+        t = self._ws_thread
+        return bool(self._alive and t is not None and t.is_alive())
+
+    def stop(self, timeout: float = 3.0) -> None:
+        """请求停止长连接线程（换飞书应用凭据 / 关闭程序时用）。"""
+        self._stopping = True
+        loop = self._loop
+        if loop is not None:
+            try:
+                loop.call_soon_threadsafe(loop.stop)
+            except Exception:
+                log.exception("停止飞书长连接事件循环失败")
+        t = self._ws_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=timeout)
+        self._alive = False

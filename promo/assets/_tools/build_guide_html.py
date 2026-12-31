@@ -28,6 +28,20 @@ MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
         ".gif": "image/gif", ".webp": "image/webp", ".svg": "image/svg+xml"}
 
 
+def slugify(text: str) -> str:
+    """标题 → 页内锚点 id，规则对齐 GitHub：去标记与标点，空格变 -，保留中英文数字。"""
+    t = re.sub(r"!\[[^\]]*\]\([^)]+\)", "", text)
+    t = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", t)
+    t = t.replace("`", "").replace("**", "")
+    out: list[str] = []
+    for ch in t.strip().lower():
+        if ch.isalnum() or ch in "-_":
+            out.append(ch)
+        elif ch in " \t":
+            out.append("-")
+    return "".join(out)
+
+
 def embed_images(md: str, base: Path) -> str:
     """把 ![](assets/x.png) 换成 base64 data URI，避免产物依赖外部文件。"""
 
@@ -73,6 +87,9 @@ def inline(text: str) -> str:
 
     def link(m: re.Match) -> str:
         label, url = m.group(1), m.group(2)
+        if url.startswith("#"):
+            # 页内锚点：留在本页跳转，不开新标签（开了也没有 id 可落）
+            return f'<a href="{html.escape(url, quote=True)}">{label}</a>'
         return (f'<a href="{html.escape(url, quote=True)}" target="_blank" '
                 f'rel="noopener">{label}</a>')
 
@@ -121,7 +138,9 @@ def render(md: str) -> str:
         m = re.match(r"^(#{1,6})\s+(.*)$", line)
         if m:
             lv = len(m.group(1))
-            out.append(f"<h{lv}>{inline(m.group(2).strip())}</h{lv}>")
+            raw = m.group(2).strip()
+            out.append(f'<h{lv} id="{html.escape(slugify(raw), quote=True)}">'
+                       f'{inline(raw)}</h{lv}>')
             i += 1
             continue
 
@@ -207,6 +226,8 @@ hr+h2{border-top:none;padding-top:0;margin-top:28px}
 p{margin:12px 0;color:#333a45}
 a{color:var(--blue);text-decoration:none}
 a:hover{text-decoration:underline}
+html{scroll-behavior:smooth}
+h1,h2,h3,h4,h5,h6{scroll-margin-top:16px}
 hr{border:none;border-top:1px solid var(--line);margin:36px 0}
 code{background:var(--card);border:1px solid var(--line);border-radius:5px;
      padding:1px 6px;font-family:"Cascadia Code",Consolas,monospace;font-size:13px;color:#c7254e}

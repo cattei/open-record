@@ -16,6 +16,9 @@ from pathlib import Path
 
 log = logging.getLogger("config")
 
+# 自动录制时间段的默认值（星期几 / 起止时间）唯一写在 schedule.py，这里引用避免漂移。
+from schedule import DEFAULTS as SCHEDULE_DEFAULTS  # noqa: E402
+
 # 唯一默认值表。改这里，service 和 gui 同时生效。
 DEFAULTS: dict = {
     "recordings_dir": "recordings",
@@ -38,6 +41,9 @@ DEFAULTS: dict = {
     "gain": 12.0,
     "transcribe": False,
     "autostart": True,
+    # 自动录制时间段：默认关闭，只在界面上勾选启用并保存后才生效。
+    # 结构：{"enabled": bool, "days": [周一..周日共7个bool], "start": "HH:MM", "end": "HH:MM"}
+    "schedule": SCHEDULE_DEFAULTS,
     "asr": {"model": "medium", "cpu_threads": 8, "compute_type": "int8", "beam_size": 1},
     "http": {"host": "127.0.0.1", "port": 8898, "token": ""},
     "feishu": {"enabled": False, "app_id": "", "app_secret": ""},

@@ -1,5 +1,32 @@
 # 变更记录
 
+## 2026-12-31 自动录制时间段
+
+### 新增
+
+- 界面设置区新增「启用自动录制时间段」：按星期几 + 起止时间**到点自动开录、到点自动停录并收尾成 mp3**。
+  逻辑在 `app/schedule.py`（`normalize` / `current_window` / `next_window` / `describe_next` / `ScheduleRunner`），
+  `RecService._schedule_loop` 每 2 秒 tick 一次；到点停止走与 HTTP `/stop` 同一条路径。
+- 默认值：周一至周五 09:00–18:00，但默认**不启用**；开始>结束视为跨夜，开始=结束视为 24 小时，左闭右开。
+- 只停「时段自己启动的那次」录音；时段内手动停掉后本时段不再自动重开；手动开的录音不受影响。
+- 界面设置区实时显示预告（「下次：今天 18:00 自动开始」/「自动录制进行中，今天 18:00 自动停止」），未保存的改动带「（保存后生效）」。
+- `/status` 新增 `schedule` 字段：`enabled / active / days / start / end`。
+- 新增 `tests/test_schedule.py`（含排期语义、runner 协作规则、GUI/service 接线 AST 断言）。
+
+### 修复
+
+- **保存设置后飞书长连接必挂**（日志 `Lark: connect failed, err: This event loop is already running`）：
+  lark SDK 的 `lark_oapi.ws.client` 用**模块级全局**事件循环，保存设置触发服务重启后第二次 `Client.run()` 复用了已运行的 loop。
+  现在 `FeishuBot.start()` 每次新建事件循环并赋给 `lark_oapi.ws.client.loop`；服务重启时凭据没变且旧连接仍活着就**沿用**（只把 `bot.svc` 指向新服务），
+  退出时 `FeishuBot.stop()` 停掉连接线程，不再打印无意义的异常栈。
+
+### 文档
+
+- `README.md`、`promo/guide/使用指南.md` 增加「自动录制时间段」用法与排障；`promo/guide/使用指南.html` 重新生成（并给标题补了页内锚点 id）。
+- `docs/README.md` 补 `schedule` 配置键、模块说明与目录结构。
+
+---
+
 ## 2026-11-04 审计缺陷全修（22 项断言验证）
 
 ### 做了什么
